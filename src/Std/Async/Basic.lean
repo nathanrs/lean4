@@ -183,7 +183,7 @@ during execution.
 -/
 @[inline]
 def block (x : ETask ε α) : EIO ε α := do
-  match x.get with
+  match ← IO.wait x with
   | .ok a => return a
   | .error e => throw e
 
@@ -288,8 +288,8 @@ def mapTaskIO (f : α → IO β) (x : AsyncTask α) (prio := Task.Priority.defau
 /--
 Block until the `AsyncTask` in `x` finishes.
 -/
-def block (x : AsyncTask α) : IO α :=
-  match x.get with
+def block (x : AsyncTask α) : IO α := do
+  match ← IO.wait x with
   | .ok a => return a
   | .error e => throw e
 
@@ -456,7 +456,7 @@ Waits for the result of the `BaseAsync` computation, blocking if necessary.
 -/
 @[inline]
 protected def wait (self : BaseAsync α) : BaseIO α :=
-  pure ∘ Task.get =<< self.toBaseIO
+  IO.wait =<< self.toBaseIO
 
 /--
 Lifts a `BaseAsync` computation into a `Task` that can be awaited and joined.
