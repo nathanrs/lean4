@@ -268,19 +268,21 @@ typedef struct {
 } lean_thunk_object;
 
 struct lean_task;
+struct lean_task_waiter;
 
 /* Data required for executing a Lean task. It is released as soon as
    the task terminates even if the task object itself is still referenced. */
 typedef struct {
-    lean_object *        m_closure;
-    struct lean_task *   m_head_dep;
-    struct lean_task *   m_next_dep;
-    unsigned             m_prio;
+    lean_object *             m_closure;
+    struct lean_task *        m_head_dep;
+    struct lean_task *        m_next_dep;
+    struct lean_task_waiter * m_waiters;
+    unsigned                  m_prio;
     // This field is atomic as we access it both with and without holding the task_manager mutex.
-    _Atomic(uint8_t)     m_canceled;
+    _Atomic(uint8_t)          m_canceled;
     // If true, task will not be freed until finished
-    uint8_t              m_keep_alive;
-    uint8_t              m_deleted;
+    uint8_t                   m_keep_alive;
+    uint8_t                   m_deleted;
 } lean_task_imp;
 
 /* Object of type `Task _`. The lifetime of a `lean_task` object can be represented as a state machine with atomic

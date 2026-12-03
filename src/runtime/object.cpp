@@ -72,6 +72,12 @@ __attribute__((weak)) void free_sized(void *ptr, size_t) {
 #define LEAN_MAX_PRIO 8
 #define LEAN_SYNC_PRIO std::numeric_limits<unsigned>::max()
 
+struct lean_task_waiter {
+    lean::condition_variable * m_cv;
+    lean_task_waiter *         m_next;
+    bool                       m_notified;
+};
+
 namespace lean {
 
 static bool should_abort_on_panic() {
@@ -754,12 +760,14 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 // Tasks
 
 LEAN_THREAD_PTR(lean_task_object, g_current_task_object);
+MK_THREAD_LOCAL_GET_DEF(condition_variable, get_task_wait_cv);
 
 static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive) {
     lean_task_imp * imp = (lean_task_imp*)lean_alloc_small_object(sizeof(lean_task_imp));
     imp->m_closure     = c;
     imp->m_head_dep    = nullptr;
     imp->m_next_dep    = nullptr;
+    imp->m_waiters     = nullptr;
     imp->m_prio        = prio;
     imp->m_canceled    = false;
     imp->m_keep_alive  = keep_alive;
@@ -792,6 +800,7 @@ class task_manager {
     unsigned                                      m_max_prio{0};
     condition_variable                            m_queue_cv;
     condition_variable                            m_task_finished_cv;
+    unsigned                                      m_wait_any_count{0};
     condition_variable                            m_dedicated_finished_cv;
     bool                                          m_shutting_down{false};
 
@@ -836,6 +845,7 @@ class task_manager {
 
     void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
+        lean_assert(imp->m_waiters == nullptr);
         object * c              = imp->m_closure;
         lean_task_object * it   = imp->m_head_dep;
         imp->m_closure     = nullptr;
@@ -961,9 +971,22 @@ class task_manager {
         t->m_imp   = nullptr;
         t->m_value = v;
         /* `t` may be freed at any point after this line. */
+        lean_task_waiter * waiters = imp->m_waiters;
+        imp->m_waiters = nullptr;
+        // Notify waiters while holding `m_mutex` and before `handle_finished` (which may unlock for
+        // `sync := true` dependents), ensuring each stack-allocated waiter stays alive during `notify_one`.
+        while (waiters) {
+            lean_task_waiter * next = waiters->m_next;
+            waiters->m_next = nullptr;
+            waiters->m_notified = true;
+            waiters->m_cv->notify_one();
+            waiters = next;
+        }
+        if (m_wait_any_count > 0) {
+            m_task_finished_cv.notify_all();
+        }
         handle_finished(lock, imp);
         free_task_imp(imp);
-        m_task_finished_cv.notify_all();
     }
 
     void handle_finished(unique_lock<mutex> & lock, lean_task_imp * imp) {
@@ -1071,7 +1094,13 @@ public:
             else
                 m_queue_cv.notify_one();
         }
-        m_task_finished_cv.wait(lock, [&]() { return t->m_value != nullptr; });
+        lean_task_imp * imp = t->m_imp.load(std::memory_order_relaxed);
+        lean_assert(imp != nullptr);
+        condition_variable & cv = get_task_wait_cv();
+        lean_task_waiter waiter { &cv, imp->m_waiters, false };
+        imp->m_waiters = &waiter;
+        cv.wait(lock, [&]() { return waiter.m_notified; });
+        lean_assert(t->m_value != nullptr);
         if (in_pool) {
             m_max_std_workers--;
         }
@@ -1081,9 +1110,12 @@ public:
         if (object * t = wait_any_check(task_list))
             return t;
         unique_lock<mutex> lock(m_mutex);
+        m_wait_any_count++;
         while (true) {
-            if (object * t = wait_any_check(task_list))
+            if (object * t = wait_any_check(task_list)) {
+                m_wait_any_count--;
                 return t;
+            }
             m_task_finished_cv.wait(lock);
         }
     }
